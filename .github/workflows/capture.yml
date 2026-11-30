@@ -1,0 +1,93 @@
+name: Windows 11 capture probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Windows action to validate
+        type: choice
+        required: true
+        options: [gui, win-e, win-v, win-d, win-l]
+
+permissions: {}
+
+jobs:
+  probe:
+    if: >-
+      github.repository == 'paulino-ops/windows11-capture-probe' &&
+      github.ref == 'refs/heads/capture' &&
+      github.event.repository.visibility == 'public' &&
+      toJSON(github.event.repository.private) == 'false'
+    permissions:
+      contents: write
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Capture and encrypt
+        timeout-minutes: 4
+        id: capture
+        shell: pwsh
+        env:
+          PROBE_STAGE: ${{ inputs.stage }}
+          RECIPIENT_KEY: ${{ vars.CAPTURE_RECIPIENT_PUBLIC_KEY }}
+        run: |
+          if ($env:PROBE_STAGE -notin @('gui','win-e','win-v','win-d','win-l')) { throw 'Invalid stage.' }
+          $ErrorActionPreference = 'Stop'
+          try {
+            $key = [Convert]::FromBase64String($env:RECIPIENT_KEY)
+            $rsa = [Security.Cryptography.RSA]::Create()
+            try {
+              $read = 0
+              $rsa.ImportSubjectPublicKeyInfo($key,[ref]$read)
+              if ($read -ne $key.Length -or $rsa.KeySize -lt 3072) { throw 'Invalid key.' }
+            } finally { $rsa.Dispose() }
+          } catch { throw 'Recipient public key configuration is invalid.' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'capture-evidence'
+          New-Item -Path $evidence -ItemType Directory -Force | Out-Null
+          $ok = 'true'
+          try {
+            try {
+              ./scripts/Probe-Capture.ps1 -Stage $env:PROBE_STAGE -OutputDirectory $evidence *> (Join-Path $evidence 'runner.log')
+            } catch {
+              $_ | Out-String | Add-Content -LiteralPath (Join-Path $evidence 'runner.log')
+              $ok = 'false'
+            }
+            $envelope = Join-Path $env:RUNNER_TEMP 'evidence.enc.json'
+            ./scripts/Protect-Evidence.ps1 -Evidence $evidence -PublicKeyBase64 $env:RECIPIENT_KEY -Output $envelope
+            "probe_ok=$ok" >> $env:GITHUB_OUTPUT
+          } catch { throw 'Capture evidence could not be encrypted.' }
+          finally { Remove-Item -LiteralPath $evidence -Recurse -Force -ErrorAction SilentlyContinue }
+      - name: Save encrypted evidence as a draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROBE_STAGE: ${{ inputs.stage }}
+          PROBE_OK: ${{ steps.capture.outputs.probe_ok }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "capture-$env:PROBE_STAGE-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $body = @{
+            tag_name = $tag
+            target_commitish = $env:GITHUB_SHA
+            name = $tag
+            body = 'Encrypted test evidence. Visual validation is pending.'
+            draft = $true
+            prerelease = $true
+          } | ConvertTo-Json
+          try {
+            $release = Invoke-RestMethod -Uri $url -Method Post -Headers $headers -ContentType 'application/json' -Body $body -MaximumRedirection 0 -TimeoutSec 20
+            if ($release.draft -ne $true) { throw 'Release is not a draft.' }
+            $upload = [Uri](($release.upload_url -replace '\{.*$','') + '?name=evidence.enc.json')
+            $uploadPath = "/repos/$env:GITHUB_REPOSITORY/releases/$($release.id)/assets"
+            if ($upload.Scheme -cne 'https' -or $upload.Host -cne 'uploads.github.com' -or
+                -not $upload.IsDefaultPort -or $upload.UserInfo -or $upload.AbsolutePath -cne $uploadPath) {
+              throw 'Unexpected upload destination.'
+            }
+            $null = Invoke-RestMethod -Uri $upload -Method Post -Headers $headers -ContentType 'application/json' -InFile (Join-Path $env:RUNNER_TEMP 'evidence.enc.json') -MaximumRedirection 0 -TimeoutSec 30
+          } catch { throw 'The encrypted draft could not be stored.' }
+          if ($env:PROBE_OK -ne 'true') { throw 'The probe failed. Diagnostics are inside the encrypted evidence.' }

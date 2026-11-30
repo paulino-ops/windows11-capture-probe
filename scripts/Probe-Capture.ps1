@@ -1,0 +1,213 @@
+param(
+    [Parameter(Mandatory)][ValidateSet('gui','win-e','win-v','win-d','win-l')][string]$Stage,
+    [Parameter(Mandatory)][string]$OutputDirectory
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = (New-Item -Path $OutputDirectory -ItemType Directory -Force).FullName
+$diagnostic = [ordered]@{ stage = $Stage; status = 'falhou'; checks = [ordered]@{} }
+$fixtures = [Collections.Generic.List[Diagnostics.Process]]::new()
+
+function Wait-Until([scriptblock]$Predicate, [string]$Failure, [int]$Seconds = 8) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $value = & $Predicate
+        if ($value) { return $value }
+        Start-Sleep -Milliseconds 160
+    } while ($clock.Elapsed.TotalSeconds -lt $Seconds)
+    throw $Failure
+}
+
+function Act([byte]$Modifier,[byte]$Key,[string]$Name) {
+    if ($script:recorder.HasExited) { throw 'O gravador terminou antes da ação.' }
+    $script:actions.Add(@{ key = $Name; at = [Math]::Round($script:captureClock.Elapsed.TotalSeconds,3) })
+    [CaptureProbe]::Chord($Modifier,$Key)
+}
+
+function Open-Fixture([string]$Label,[int]$Left = 85,[int]$Top = 115) {
+    $ready = Join-Path $env:RUNNER_TEMP ("capture-probe-" + [guid]::NewGuid().ToString('N'))
+    $stdout = "$ready.stdout.log"
+    $stderr = "$ready.stderr.log"
+    $p = Start-Process -RedirectStandardOutput $stdout -RedirectStandardError $stderr -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru -ArgumentList @(
+        '-NoProfile','-STA','-File', ('"{0}"' -f (Join-Path $PSScriptRoot 'Probe-Fixture.ps1')),
+        '-Ready', ('"{0}"' -f $ready), '-Title', ('"{0}"' -f $Label), '-Left',$Left,'-Top',$Top
+    )
+    $fixtures.Add($p)
+    $handle = Wait-Until {
+        if ($p.HasExited) { throw 'A aplicação gráfica de teste terminou prematuramente.' }
+        if (Test-Path -LiteralPath $ready) {
+            $raw = [IO.File]::ReadAllText($ready)
+            if ($raw -match '^\d+$') { [IntPtr][long]$raw }
+        }
+    } 'A aplicação gráfica não criou uma janela.'
+    @{ Handle = $handle; Ready = $ready }
+}
+
+function Focus-Fixture($Fixture) {
+    [void][CaptureProbe]::SetForegroundWindow($Fixture.Handle)
+    [void](Wait-Until { [CaptureProbe]::GetForegroundWindow() -eq $Fixture.Handle } 'A janela de teste não recebeu o foco.')
+}
+
+function Clipboard-Element([string]$Name) {
+    $filter = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty,$Name)
+    $shellIds = @(Get-Process -Name TextInputHost,ShellExperienceHost -ErrorAction SilentlyContinue | ForEach-Object Id)
+    foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition)) {
+        if ($window.Current.ProcessId -notin $shellIds -or $window.Current.IsOffscreen) { continue }
+        $item = $window.FindFirst([Windows.Automation.TreeScope]::Descendants,$filter)
+        if ($item -and -not $item.Current.IsOffscreen) { return $item }
+    }
+}
+
+function Click-Element($Element) {
+    $point = $Element.GetClickablePoint()
+    [CaptureProbe]::Click([int]$point.X,[int]$point.Y)
+}
+
+function Record([string]$Name,[scriptblock]$Procedure,[int]$Tail = 2) {
+    $file = Join-Path $root "$Name.mp4"
+    $log = Join-Path $root "$Name.ffmpeg.log"
+    $progress = Join-Path $root "$Name.progress.txt"
+    $start = [Diagnostics.ProcessStartInfo]::new($ffmpeg)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardError = $true
+    foreach ($arg in @('-hide_banner','-v','warning','-y','-f','gdigrab','-framerate','24',
+            '-draw_mouse','1','-i','desktop','-an','-c:v','libx264','-threads','2','-preset','ultrafast',
+            '-vf','scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2',
+            '-pix_fmt','yuv420p','-crf','23','-maxrate','2M','-bufsize','4M','-t','46','-movflags','+faststart','-progress',$progress,$file)) {
+        $start.ArgumentList.Add($arg)
+    }
+    $script:actions = [Collections.Generic.List[object]]::new()
+    $script:captureClock = [Diagnostics.Stopwatch]::StartNew()
+    $script:recorder = [Diagnostics.Process]::Start($start)
+    $stderr = $script:recorder.StandardError.ReadToEndAsync()
+    try {
+        [void](Wait-Until {
+            if ($script:recorder.HasExited) { throw 'FFmpeg terminou sem iniciar a captura gráfica.' }
+            (Test-Path -LiteralPath $progress) -and ((Get-Content -Raw -LiteralPath $progress) -match '(?m)^frame=\s*[1-9]\d*\s*$')
+        } 'FFmpeg não confirmou fotogramas do ambiente de trabalho.')
+        Start-Sleep -Milliseconds 850
+        & $Procedure
+        Start-Sleep -Seconds $Tail
+        if ($script:recorder.HasExited) { throw 'A gravação terminou antes do fim do procedimento.' }
+    } finally {
+        if (-not $script:recorder.HasExited) {
+            try { $script:recorder.StandardInput.WriteLine('q') } catch [IO.IOException] {}
+            if (-not $script:recorder.WaitForExit(7000)) { $script:recorder.Kill(); $script:recorder.WaitForExit() }
+        }
+        $stderr.GetAwaiter().GetResult() | Set-Content -LiteralPath $log -Encoding utf8
+        @{ timebase = 'segundos monotónicos desde o arranque do gravador'; events = @($script:actions.ToArray()) } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $root "$Name.teclas.json") -Encoding utf8
+    }
+    if ($script:recorder.ExitCode -ne 0) { throw 'FFmpeg falhou. Consulte o diagnóstico da gravação.' }
+    $info = & $ffprobe -v error -select_streams 'v:0' -show_entries 'stream=codec_name,nb_frames,width,height:format=duration' -of json $file
+    if ($LASTEXITCODE) { throw 'O MP4 não abriu no FFprobe.' }
+    $info | Set-Content -LiteralPath (Join-Path $root "$Name.media.json") -Encoding utf8
+    $media = ($info -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($media.streams[0].codec_name -ne 'h264' -or [int]$media.streams[0].nb_frames -lt 24) {
+        throw 'O MP4 não contém vídeo H.264 suficiente.'
+    }
+    $decodeArgs = @('-hide_banner','-nostdin','-v','info','-xerror','-threads','2','-i',$file,
+                    '-vf','blackdetect=d=0.8:pix_th=0.10,freezedetect=n=-50dB:d=0.8','-an','-f','null','NUL')
+    $decoding = & $ffmpeg @decodeArgs 2>&1
+    $exit = $LASTEXITCODE
+    $decoding | Set-Content -LiteralPath (Join-Path $root "$Name.decode.log") -Encoding utf8
+    if ($exit) { throw 'O MP4 falhou na descodificação integral.' }
+    return [double]$media.format.duration
+}
+
+try {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'A prova corre apenas no runner hospedado.'
+    }
+    $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $diagnostic.checks.os = @{
+        build = [int]$os.CurrentBuild
+        type = $os.InstallationType
+        architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        process_architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+    }
+    if ($diagnostic.checks.os.build -lt 22000 -or $os.InstallationType -ne 'Client') { throw 'A imagem não é Windows 11 cliente.' }
+    if ($diagnostic.checks.os.architecture -ne 'Arm64' -or $diagnostic.checks.os.process_architecture -ne 'Arm64') {
+        throw 'A prova exige Windows e PowerShell ARM64 nativos.'
+    }
+    if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+        throw 'O runner não tem sessão de utilizador interativa.'
+    }
+    Add-Type -AssemblyName System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+    Add-Type -Path (Join-Path $PSScriptRoot 'Probe-Desktop.cs')
+    [CaptureProbe]::UsePhysicalCoordinates()
+    $diagnostic.checks.desktop_initial = [CaptureProbe]::InputDesktop()
+    if ($diagnostic.checks.desktop_initial -ne 'Default' -or [Windows.Forms.Screen]::AllScreens.Count -ne 1) {
+        throw 'A prova exige um ecrã acessível num ambiente de trabalho interativo Default.'
+    }
+
+    $url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-winarm64-gpl-8.1.zip'
+    $expected = '2c33782b84f6f6693a6a850a0905cfe570cc49016514c72c4c20b71ae52bfdd8'
+    $archive = Join-Path $env:RUNNER_TEMP 'capture-probe-ffmpeg-arm64.zip'
+    $tools = Join-Path $env:RUNNER_TEMP 'capture-probe-ffmpeg'
+    Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 75
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'O hash de FFmpeg ARM64 diverge.' }
+    Expand-Archive -LiteralPath $archive -DestinationPath $tools
+    $ffmpeg = (Get-ChildItem -LiteralPath $tools -Filter ffmpeg.exe -Recurse | Select-Object -First 1).FullName
+    $ffprobe = Join-Path (Split-Path $ffmpeg) 'ffprobe.exe'
+    $devices = & $ffmpeg -hide_banner -devices
+    if ($LASTEXITCODE -ne 0 -or ($devices -join [Environment]::NewLine) -notmatch '\bgdigrab\b') {
+        throw 'FFmpeg ARM64 não conseguiu listar o dispositivo gdigrab.'
+    }
+    $diagnostic.checks.ffmpeg_arm64_sha256 = $expected
+
+    switch ($Stage) {
+        'gui' {
+            $diagnostic.checks.gui_duration = Record 'gui' {
+                $fixture = Open-Fixture 'Windows capture probe - janela de teste'
+                Focus-Fixture $fixture
+                [void](Wait-Until { [CaptureProbe]::IsWindowVisible($fixture.Handle) } 'A janela gráfica não ficou visível.')
+            }
+        }
+        { $_ -in @('win-e','win-v','win-d') } {
+            . (Join-Path $PSScriptRoot 'Probe-Shortcuts.ps1')
+        }
+        'win-l' {
+            $fixture = Open-Fixture 'Windows capture probe - teste de bloqueio sem dados pessoais'
+            Focus-Fixture $fixture
+            $diagnostic.checks.win_l_duration = Record 'win-l' {
+                Act 0x5b 0x4c 'Windows+L'
+                $diagnostic.checks.desktop_after_win_l = Wait-Until {
+                    $desktop = [CaptureProbe]::InputDesktop()
+                    if ($desktop -ne 'Default') { $desktop }
+                } 'Windows + L não produziu uma mudança observável no ambiente de trabalho de entrada.'
+            } 4
+            $lockTime = $script:actions[0].at
+            if ($diagnostic.checks.win_l_duration -lt $lockTime+2) { throw 'O MP4 não contém dois segundos depois da tecla.' }
+            $before = [Math]::Max(0,$lockTime-.4).ToString([Globalization.CultureInfo]::InvariantCulture)
+            $after = ($lockTime+1.5).ToString([Globalization.CultureInfo]::InvariantCulture)
+            $firstFrame = & $ffmpeg -nostdin -v error -ss $before -i (Join-Path $root 'win-l.mp4') -frames:v 1 -f framemd5 -
+            if ($LASTEXITCODE) { throw 'O fotograma anterior ao bloqueio não abriu.' }
+            $lastFrame = & $ffmpeg -nostdin -v error -ss $after -i (Join-Path $root 'win-l.mp4') -frames:v 1 -f framemd5 -
+            if ($LASTEXITCODE) { throw 'O fotograma posterior ao bloqueio não abriu.' }
+            $beforeHash = ($firstFrame[-1] -split ',')[-1].Trim()
+            $afterHash = ($lastFrame[-1] -split ',')[-1].Trim()
+            if ($beforeHash -notmatch '^[a-f0-9]{32}$' -or $afterHash -notmatch '^[a-f0-9]{32}$' -or $beforeHash -eq $afterHash) {
+                throw 'O MP4 não mostrou uma diferença de imagem verificável após a tecla.'
+            }
+            $sampleArgs = @('-nostdin','-v','info','-ss',$after,'-i',(Join-Path $root 'win-l.mp4'),
+                            '-vf','blackframe=amount=98:threshold=32','-frames:v','1','-f','null','NUL')
+            $sample = & $ffmpeg @sampleArgs 2>&1
+            if ($LASTEXITCODE -or ($sample -join [Environment]::NewLine) -match 'pblack:') {
+                throw 'O fotograma posterior à tecla está preto ou não é legível.'
+            }
+            $diagnostic.checks.lock_frames = @{ before = $beforeHash; after = $afterHash }
+        }
+    }
+    $diagnostic.status = 'validação visual pendente'
+} catch {
+    $diagnostic.error = $_.Exception.Message
+    throw
+} finally {
+    foreach ($p in $fixtures) { if (-not $p.HasExited) { $p.Kill() } }
+    $diagnostic | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $root 'diagnostico.json') -Encoding utf8
+}
