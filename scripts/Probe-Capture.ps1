@@ -24,14 +24,18 @@ function Act([byte]$Modifier,[byte]$Key,[string]$Name) {
     [CaptureProbe]::Chord($Modifier,$Key)
 }
 
-function Open-Fixture([string]$Label,[int]$Left = 85,[int]$Top = 115) {
+function Open-Fixture {
+    param([string]$Label,[int]$Left = 85,[int]$Top = 115,[switch]$Interactive)
     $ready = Join-Path $env:RUNNER_TEMP ("capture-probe-" + [guid]::NewGuid().ToString('N'))
     $stdout = "$ready.stdout.log"
     $stderr = "$ready.stderr.log"
-    $p = Start-Process -RedirectStandardOutput $stdout -RedirectStandardError $stderr -FilePath (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru -ArgumentList @(
+    $arguments = @(
         '-NoProfile','-STA','-File', ('"{0}"' -f (Join-Path $PSScriptRoot 'Probe-Fixture.ps1')),
         '-Ready', ('"{0}"' -f $ready), '-Title', ('"{0}"' -f $Label), '-Left',$Left,'-Top',$Top
     )
+    if ($Interactive) { $arguments += '-Interactive' }
+    $startup = if ($Interactive) { @{NoNewWindow = $true} } else { @{WindowStyle = 'Hidden'} }
+    $p = Start-Process -RedirectStandardOutput $stdout -RedirectStandardError $stderr -FilePath (Join-Path $PSHOME 'pwsh.exe') -PassThru -ArgumentList $arguments @startup
     $fixtures.Add($p)
     $handle = Wait-Until {
         if ($p.HasExited) { throw 'A aplicação gráfica de teste terminou prematuramente.' }
@@ -40,12 +44,118 @@ function Open-Fixture([string]$Label,[int]$Left = 85,[int]$Top = 115) {
             if ($raw -match '^\d+$') { [IntPtr][long]$raw }
         }
     } 'A aplicação gráfica não criou uma janela.'
-    @{ Handle = $handle; Ready = $ready }
+    $fixture = @{ Handle = $handle; Ready = $ready }
+    if ($Interactive) { $fixture.Button = [IntPtr][long][IO.File]::ReadAllText("$ready.button") }
+    $fixture
 }
 
 function Focus-Fixture($Fixture) {
     [void][CaptureProbe]::SetForegroundWindow($Fixture.Handle)
     [void](Wait-Until { [CaptureProbe]::GetForegroundWindow() -eq $Fixture.Handle } 'A janela de teste não recebeu o foco.')
+}
+
+function Get-Foreground {
+    $window = [CaptureProbe]::GetForegroundWindow()
+    $processId = [CaptureProbe]::WindowProcessId($window)
+    @{
+        Window = $window
+        Process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        Class = [CaptureProbe]::WindowClass($window)
+        Title = [CaptureProbe]::WindowTitle($window)
+    }
+}
+
+function Test-WindowsOwner($Process, [string]$RelativePath) {
+    $expectedPath = Join-Path $env:SystemRoot $RelativePath
+    if ($Process.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
+        $Process.Path -ne $expectedPath) { return $false }
+    $signature = Get-AuthenticodeSignature -LiteralPath $expectedPath
+    $signature.Status -eq 'Valid' -and
+        $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -in
+            @('Microsoft Windows','Microsoft Corporation','Microsoft Windows Publisher')
+}
+
+function Test-PrivacyWindow($Foreground) {
+    $heading = 'Choose privacy settings for your device'
+    if ($Foreground.Class -cne 'Windows.UI.Core.CoreWindow' -or
+        -not (Test-WindowsOwner $Foreground.Process 'System32\WWAHost.exe')) { return $false }
+    if ($Foreground.Title -ceq $heading) { return $true }
+    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($Foreground.Window)
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $heading)
+    $headingElement = $rootElement.FindFirst([Windows.Automation.TreeScope]::Subtree, $condition)
+    $headingElement -and -not $headingElement.Current.IsOffscreen
+}
+
+function Initialize-GuiDesktop {
+    $eventRepository = (Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json).repository
+    if ($Stage -cne 'gui' -or $env:GITHUB_REPOSITORY -cne 'paulino-ops/windows11-capture-probe' -or
+        $env:GITHUB_REF -cne 'refs/heads/capture' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+        $eventRepository.private -ne $false -or $eventRepository.visibility -cne 'public') {
+        throw 'A preparação gráfica só está autorizada na prova gui do repositório público.'
+    }
+    $diagnostic.checks.gui_shell_ready = $false
+    [void](Wait-Until { [CaptureProbe]::GetShellWindow() -ne [IntPtr]::Zero } 'A shell do Windows não ficou disponível.')
+    $diagnostic.checks.gui_shell_ready = $true
+    $diagnostic.checks.gui_preparation = @()
+    $privacyStopped = $false
+    for ($pass = 0; $pass -lt 4; $pass++) {
+        $foreground = Get-Foreground
+        if (-not $foreground.Process) { break }
+        $owner = $foreground.Process
+        switch ($owner.ProcessName) {
+            'WWAHost' {
+                if ($privacyStopped -or -not (Test-PrivacyWindow $foreground)) {
+                    throw 'WWAHost em primeiro plano sem uma identificação segura e única do assistente de privacidade.'
+                }
+                try {
+                    $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
+                    New-Item -Path $policy -Force | Out-Null
+                    New-ItemProperty -LiteralPath $policy -Name DisablePrivacyExperience -PropertyType DWord -Value 1 -Force | Out-Null
+                    $diagnostic.checks.gui_privacy_policy = 'applied'
+                } catch {
+                    $diagnostic.checks.gui_privacy_policy = 'not-applied'
+                }
+                if ([CaptureProbe]::GetForegroundWindow() -ne $foreground.Window -or
+                    [CaptureProbe]::WindowProcessId($foreground.Window) -ne $owner.Id) {
+                    throw 'A janela de privacidade mudou antes de poder ser fechada.'
+                }
+                $owner.Kill()
+                if (-not $owner.WaitForExit(3000)) { throw 'O assistente de privacidade não terminou.' }
+                $privacyStopped = $true
+                $diagnostic.checks.gui_preparation += 'verified-privacy-host-stopped'
+            }
+            'StartMenuExperienceHost' {
+                if ($foreground.Class -cne 'Windows.UI.Core.CoreWindow' -or $foreground.Title -cne 'Start' -or
+                    -not (Test-WindowsOwner $owner 'SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe') -or
+                    -not [CaptureProbe]::DismissForeground($foreground.Window, $owner.Id, $true)) {
+                    throw 'Não foi possível confirmar e fechar o menu Iniciar.'
+                }
+                $diagnostic.checks.gui_preparation += 'verified-start-menu-dismissed'
+            }
+            'SystemPropertiesPerformance' {
+                if ($foreground.Class -cne '#32770' -or $foreground.Title -cnotin @('System Properties','Performance Options') -or
+                    -not (Test-WindowsOwner $owner 'System32\SystemPropertiesPerformance.exe') -or
+                    -not [CaptureProbe]::DismissForeground($foreground.Window, $owner.Id, $false)) {
+                    throw 'Não foi possível confirmar e fechar o diálogo de desempenho.'
+                }
+                $diagnostic.checks.gui_preparation += 'verified-performance-dialog-closed'
+            }
+            default { return }
+        }
+        [void](Wait-Until { [CaptureProbe]::GetForegroundWindow() -ne $foreground.Window } 'A janela identificada continuou em primeiro plano.' 3)
+    }
+}
+
+function Confirm-GuiInteraction($Fixture, [int]$ExpectedClicks) {
+    [void](Wait-Until {
+        [CaptureProbe]::TryClickControl($Fixture.Handle, $Fixture.Button)
+    } 'O botão da aplicação de teste está oculto ou tapado.')
+    [void](Wait-Until {
+        if ([CaptureProbe]::GetForegroundWindow() -ne $Fixture.Handle) { return $false }
+        $receipt = "$($Fixture.Ready).clicks"
+        (Test-Path -LiteralPath $receipt) -and ([IO.File]::ReadAllText($receipt) -ceq "$ExpectedClicks")
+    } 'A aplicação de teste não recebeu o foco ou não confirmou o clique.')
 }
 
 function Clipboard-Element([string]$Name) {
@@ -162,20 +272,19 @@ try {
 
     switch ($Stage) {
         'gui' {
-            $diagnostic.checks.gui_duration = Record 'gui' {
-                $diagnostic.checks.gui_shell_ready = $false
-                try {
-                    [void](Wait-Until {
-                        [CaptureProbe]::GetShellWindow() -ne [IntPtr]::Zero
-                    } 'A shell do Windows não ficou disponível. Consulte a gravação para identificar o ecrã que bloqueou o arranque.')
-                    $diagnostic.checks.gui_shell_ready = $true
-                    $fixture = Open-Fixture 'Windows capture probe - janela de teste'
-                    [void](Wait-Until { [CaptureProbe]::IsWindowVisible($fixture.Handle) } 'A janela gráfica não ficou visível.')
-                    Focus-Fixture $fixture
-                } catch {
-                    $diagnostic.checks.gui_foreground_class = [CaptureProbe]::ForegroundClass()
-                    throw
+            try {
+                Initialize-GuiDesktop
+                $fixture = Open-Fixture 'Windows capture probe - janela de teste' -Interactive
+                Confirm-GuiInteraction $fixture 1
+                $diagnostic.checks.gui_preflight_click = $true
+                $diagnostic.checks.gui_duration = Record 'gui' {
+                    Confirm-GuiInteraction $fixture 2
+                    $diagnostic.checks.gui_recorded_click = $true
                 }
+            } finally {
+                $foreground = Get-Foreground
+                $diagnostic.checks.gui_foreground_class = $foreground.Class
+                if ($foreground.Process) { $diagnostic.checks.gui_foreground_process = $foreground.Process.ProcessName }
             }
         }
         { $_ -in @('win-e','win-v','win-d') } {

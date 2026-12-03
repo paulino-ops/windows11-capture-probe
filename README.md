@@ -4,6 +4,16 @@ Manual checks on the standard GitHub-hosted Windows 11 ARM64 runner. The public 
 
 The workflow uses fictitious text in a real WinForms window and captures the actual desktop. The lock test ends without unlocking. A black, frozen or missing view of the lock screen does not qualify.
 
+## Preparing the desktop for `gui`
+
+The Windows 11 ARM64 image can present the first-sign-in privacy experience over the interactive desktop. The image-level fix is to enable Microsoft's `DisablePrivacyExperience` policy before the runner user's first sign-in. This manual workflow starts after sign-in. On a disposable runner it attempts the documented policy to prevent a new launch and may terminate the current foreground privacy host once, after confirming the exact prompt, window class, session, system path and Microsoft signature. The policy alone does not close an existing window.
+
+The preparation can also dismiss the verified Start menu with Escape and close either of the two identified performance dialogs. Other windows, including OneDrive or Windows Terminal, are left alone. An unidentified or persistent overlay can fail the test. The script does not use a pending setup screen as evidence of a working desktop.
+
+The WinForms button must be the actual target at its screen coordinates. Before video capture begins, a real click must activate the fixture and increment its counter. A second verified click changes the visible counter during recording. Success also requires a decodable MP4 and visual confirmation that the fixture appeared and that the recorded click reached it. Check the encrypted diagnostics if no recording was started.
+
+[Runner image issue](https://github.com/actions/runner-images/issues/14069) · [Electron workaround](https://github.com/electron/electron/pull/54535) · [Microsoft policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience)
+
 ## Evidence and visibility
 
 Configure the repository variable `CAPTURE_RECIPIENT_PUBLIC_KEY` with Base64 DER SubjectPublicKeyInfo for an RSA key of at least 3072 bits. The dispatch form does not accept a replacement key. Keep the matching private key in protected storage outside GitHub and the runner. Check the public key fingerprint against that key before dispatching.
