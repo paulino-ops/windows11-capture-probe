@@ -59,6 +59,7 @@ function Get-Foreground {
     $processId = [CaptureProbe]::WindowProcessId($window)
     @{
         Window = $window
+        ProcessId = $processId
         Process = Get-Process -Id $processId -ErrorAction SilentlyContinue
         Class = [CaptureProbe]::WindowClass($window)
         Title = [CaptureProbe]::WindowTitle($window)
@@ -75,16 +76,104 @@ function Test-WindowsOwner($Process, [string]$RelativePath) {
             @('Microsoft Windows','Microsoft Corporation','Microsoft Windows Publisher')
 }
 
-function Test-PrivacyWindow($Foreground) {
-    $heading = 'Choose privacy settings for your device'
-    if ($Foreground.Class -cne 'Windows.UI.Core.CoreWindow' -or
-        -not (Test-WindowsOwner $Foreground.Process 'System32\WWAHost.exe')) { return $false }
-    if ($Foreground.Title -ceq $heading) { return $true }
-    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($Foreground.Window)
+function Get-IdentityCheck([scriptblock]$ReadValue, [scriptblock]$Matches) {
+    try {
+        $value = & $ReadValue
+        $status = if ($null -eq $value -or ($value -is [string] -and [string]::IsNullOrWhiteSpace($value))) {
+            'missing'
+        } elseif (& $Matches $value) {
+            'validated'
+        } else {
+            'mismatch'
+        }
+        [ordered]@{ status = $status; value = $value }
+    } catch {
+        [ordered]@{
+            status = 'query-error'
+            value = $null
+            error_category = $_.CategoryInfo.Category.ToString()
+            exception_type = $_.Exception.GetBaseException().GetType().Name
+        }
+    }
+}
+
+function Get-PrivacyHeadingVisibility([IntPtr]$Window, [string]$Heading) {
+    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    if (-not $rootElement) { return }
     $condition = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::NameProperty, $heading)
+        [Windows.Automation.AutomationElement]::NameProperty, $Heading)
     $headingElement = $rootElement.FindFirst([Windows.Automation.TreeScope]::Subtree, $condition)
-    $headingElement -and -not $headingElement.Current.IsOffscreen
+    if ($headingElement) {
+        if ($headingElement.Current.IsOffscreen) { 'offscreen' } else { 'visible' }
+    }
+}
+
+function Get-PrivacyWindowIdentity($Foreground) {
+    $heading = 'Choose privacy settings for your device'
+    $owner = $Foreground.Process
+    $expectedPath = Join-Path $env:SystemRoot 'System32\WWAHost.exe'
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $notChecked = @{ status = 'not-checked'; value = $null }
+    $identity = [ordered]@{
+        status = 'rejected'
+        rejection_reason = $null
+        expected_session_id = $sessionId
+        expected_path = $expectedPath
+        process_name = Get-IdentityCheck { $owner.ProcessName } { param($value) $value -eq 'WWAHost' }
+        pid = Get-IdentityCheck { if ($owner.Id -gt 0) { $owner.Id } } { param($value) $value -eq $Foreground.ProcessId }
+        session_id = Get-IdentityCheck { $owner.SessionId } { param($value) $value -eq $sessionId }
+        executable_path = Get-IdentityCheck {
+            # Process.Path can suppress access errors while resolving MainModule.
+            $module = $owner.get_MainModule()
+            if ($module) { $module.FileName }
+        } { param($value) $value -eq $expectedPath }
+        signature = $notChecked
+        publisher = $notChecked
+        window_class = Get-IdentityCheck { $Foreground.Class } { param($value) $value -ceq 'Windows.UI.Core.CoreWindow' }
+        window_title = Get-IdentityCheck { $Foreground.Title } { param($value) $value -ceq $heading }
+        uia_heading = $notChecked
+    }
+    foreach ($check in 'process_name','pid','session_id','executable_path','window_class') {
+        if ($identity[$check].status -ne 'validated') {
+            $identity.rejection_reason = "$($check):$($identity[$check].status)"
+            return $identity
+        }
+    }
+
+    $identity.signature = Get-IdentityCheck {
+        $signature = Get-AuthenticodeSignature -LiteralPath $expectedPath
+        if ($signature) {
+            # Keep the certificate separate from the signature status without logging certificate contents.
+            $identity.publisher = Get-IdentityCheck {
+                if ($signature.SignerCertificate) {
+                    $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+                }
+            } {
+                param($value)
+                $value -in @('Microsoft Windows','Microsoft Corporation','Microsoft Windows Publisher')
+            }
+            [string]$signature.Status
+        }
+    } { param($value) $value -eq 'Valid' }
+
+    foreach ($check in 'signature','publisher') {
+        if ($identity[$check].status -ne 'validated') {
+            $identity.rejection_reason = "$($check):$($identity[$check].status)"
+            return $identity
+        }
+    }
+
+    if ($identity.window_title.status -ne 'validated') {
+        $identity.uia_heading = Get-IdentityCheck {
+            Get-PrivacyHeadingVisibility $Foreground.Window $heading
+        } { param($value) $value -ceq 'visible' }
+        if ($identity.uia_heading.status -ne 'validated') {
+            $identity.rejection_reason = "uia_heading:$($identity.uia_heading.status)"
+            return $identity
+        }
+    }
+    $identity.status = 'validated'
+    $identity
 }
 
 function Initialize-GuiDesktop {
@@ -98,6 +187,7 @@ function Initialize-GuiDesktop {
     [void](Wait-Until { [CaptureProbe]::GetShellWindow() -ne [IntPtr]::Zero } 'A shell do Windows não ficou disponível.')
     $diagnostic.checks.gui_shell_ready = $true
     $diagnostic.checks.gui_preparation = @()
+    $diagnostic.checks.gui_privacy_identity = @()
     $privacyStopped = $false
     for ($pass = 0; $pass -lt 4; $pass++) {
         $foreground = Get-Foreground
@@ -105,8 +195,14 @@ function Initialize-GuiDesktop {
         $owner = $foreground.Process
         switch ($owner.ProcessName) {
             'WWAHost' {
-                if ($privacyStopped -or -not (Test-PrivacyWindow $foreground)) {
-                    throw 'WWAHost em primeiro plano sem uma identificação segura e única do assistente de privacidade.'
+                $identity = Get-PrivacyWindowIdentity $foreground
+                $diagnostic.checks.gui_privacy_identity += $identity
+                if ($identity.status -ne 'validated') {
+                    throw "Não foi possível validar a identidade de WWAHost: $($identity.rejection_reason)."
+                }
+                if ($privacyStopped) {
+                    $identity.intervention_rejection = 'privacy-host-already-stopped'
+                    throw 'O assistente de privacidade reapareceu após a primeira intervenção.'
                 }
                 try {
                     $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
@@ -118,6 +214,7 @@ function Initialize-GuiDesktop {
                 }
                 if ([CaptureProbe]::GetForegroundWindow() -ne $foreground.Window -or
                     [CaptureProbe]::WindowProcessId($foreground.Window) -ne $owner.Id) {
+                    $identity.intervention_rejection = 'foreground-window-or-owner-changed'
                     throw 'A janela de privacidade mudou antes de poder ser fechada.'
                 }
                 $owner.Kill()
