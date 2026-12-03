@@ -1,12 +1,14 @@
 # Windows 11 capture probe
 
-Manual checks on the standard GitHub-hosted Windows 11 ARM64 runner. The public repository is dedicated to testing the generic capture scripts. Dispatch on the `capture` branch. Select one stage at a time: `gui`, `win-e`, `win-v`, `win-d`, or `win-l`. Inspect the real recording before running another stage. Static checks and workflow status are insufficient to confirm visual results.
+Manual checks on standard GitHub-hosted runners in this public repository. Dispatch on the `capture` branch. The default `arm64` option selects `windows-11-arm` and supports `gui`, `win-e`, `win-v`, `win-d`, and `win-l`. The `x64` option selects `windows-latest` and permits only `gui`. GitHub currently maps that label to Windows Server 2025. The script checks the actual Windows build, installation type and native architecture. A Server capture is labelled `gui-server-diagnostic` and is ineligible for a Windows 11 demonstration. Inspect the real recording before running another stage.
 
 The workflow uses fictitious text in a real WinForms window and captures the actual desktop. The lock test ends without unlocking. A black, frozen or missing view of the lock screen does not qualify.
 
 ## Preparing the desktop for `gui`
 
 The Windows 11 ARM64 image can present the first-sign-in privacy experience over the interactive desktop. The image-level fix is to enable Microsoft's `DisablePrivacyExperience` policy before the runner user's first sign-in. This manual workflow starts after sign-in. On a disposable runner it attempts the documented policy to prevent a new launch and may terminate the current foreground privacy host once, after confirming the exact prompt, window class, session, system path and Microsoft signature. The policy alone does not close an existing window.
+
+The exact privacy heading must be visible in the raw UI Automation tree of the verified foreground window or a native child belonging to the same process. Diagnostics distinguish an unavailable root, missing heading, hidden heading and query error. The window title alone is insufficient. Windows Server diagnostics perform the same graphical focus and click check and skip Windows 11-specific desktop preparation.
 
 The preparation can also dismiss the verified Start menu with Escape and close either of the two identified performance dialogs. Other windows, including OneDrive or Windows Terminal, are left alone. An unidentified or persistent overlay can fail the test. The script does not use a pending setup screen as evidence of a working desktop.
 

@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory)][ValidateSet('gui','win-e','win-v','win-d','win-l')][string]$Stage,
+    [ValidateSet('arm64','x64')][string]$Architecture = 'arm64',
     [Parameter(Mandatory)][string]$OutputDirectory
 )
 Set-StrictMode -Version Latest
@@ -97,15 +98,48 @@ function Get-IdentityCheck([scriptblock]$ReadValue, [scriptblock]$Matches) {
     }
 }
 
-function Get-PrivacyHeadingVisibility([IntPtr]$Window, [string]$Heading) {
-    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($Window)
-    if (-not $rootElement) { return }
-    $condition = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::NameProperty, $Heading)
-    $headingElement = $rootElement.FindFirst([Windows.Automation.TreeScope]::Subtree, $condition)
-    if ($headingElement) {
-        if ($headingElement.Current.IsOffscreen) { 'offscreen' } else { 'visible' }
+function Get-PrivacyHeadingVisibility([IntPtr]$Window, [int]$ProcessId) {
+    $heading = 'Choose privacy settings for your device'
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    $roots = @( $Window ) + @([CaptureProbe]::OwnedChildWindows($Window, $ProcessId))
+    $pending = [Collections.Generic.Stack[object]]::new()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $visited = 0
+    $rootAvailable = $false
+    $hiddenHeading = $false
+    foreach ($handle in $roots) {
+        if (-not [CaptureProbe]::IsOwnedWindow($Window, $handle, $ProcessId)) { continue }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($handle)
+        if (-not $root -or $root.Current.ProcessId -ne $ProcessId) { continue }
+        $rootAvailable = $true
+        $pending.Push(@{ Element = $root; Siblings = $false })
+        while ($pending.Count -gt 0) {
+            $visited++
+            if ($visited -gt 256 -or $clock.Elapsed.TotalSeconds -ge 5) {
+                throw [TimeoutException]::new('Limite da pesquisa por UI Automation atingido.')
+            }
+            $entry = $pending.Pop()
+            $element = $entry.Element
+            if ($entry.Siblings) {
+                $sibling = $walker.GetNextSibling($element)
+                if ($sibling) { $pending.Push(@{ Element = $sibling; Siblings = $true }) }
+            }
+            $info = $element.Current
+            if ($info.ProcessId -ne $ProcessId) { continue }
+            $native = [IntPtr][long]$info.NativeWindowHandle
+            if ($native -ne [IntPtr]::Zero -and -not [CaptureProbe]::IsOwnedWindow($Window, $native, $ProcessId)) { continue }
+            if ($info.Name -ceq $heading) {
+                if (-not $info.IsOffscreen -and [CaptureProbe]::IsWindowVisible($handle) -and
+                    ($native -eq [IntPtr]::Zero -or [CaptureProbe]::IsWindowVisible($native))) { return 'visible' }
+                $hiddenHeading = $true
+            }
+            $child = $walker.GetFirstChild($element)
+            if ($child) { $pending.Push(@{ Element = $child; Siblings = $true }) }
+        }
     }
+    if (-not $rootAvailable) { return 'root-unavailable' }
+    if ($hiddenHeading) { return 'offscreen' }
+    'heading-not-found'
 }
 
 function Get-PrivacyWindowIdentity($Foreground) {
@@ -163,14 +197,15 @@ function Get-PrivacyWindowIdentity($Foreground) {
         }
     }
 
-    if ($identity.window_title.status -ne 'validated') {
-        $identity.uia_heading = Get-IdentityCheck {
-            Get-PrivacyHeadingVisibility $Foreground.Window $heading
-        } { param($value) $value -ceq 'visible' }
-        if ($identity.uia_heading.status -ne 'validated') {
-            $identity.rejection_reason = "uia_heading:$($identity.uia_heading.status)"
-            return $identity
-        }
+    $identity.uia_heading = Get-IdentityCheck {
+        Get-PrivacyHeadingVisibility $Foreground.Window $owner.Id
+    } { param($value) $value -ceq 'visible' }
+    if ($identity.uia_heading.value -in @('root-unavailable','heading-not-found')) {
+        $identity.uia_heading.status = 'missing'
+    }
+    if ($identity.uia_heading.status -ne 'validated') {
+        $identity.rejection_reason = "uia_heading:$($identity.uia_heading.status)"
+        return $identity
     }
     $identity.status = 'validated'
     $identity
@@ -326,6 +361,20 @@ function Record([string]$Name,[scriptblock]$Procedure,[int]$Tail = 2) {
     return [double]$media.format.duration
 }
 
+function Get-ProbeWindowsScope($OS, [string]$Architecture, [string]$Stage) {
+    if ($OS.architecture -ne $Architecture -or $OS.process_architecture -ne $Architecture) {
+        throw 'A arquitetura do Windows e do PowerShell deve corresponder ao runner selecionado.'
+    }
+    if ($Architecture -eq 'x64' -and $Stage -ne 'gui') {
+        throw 'O runner x64 está limitado ao diagnóstico gui.'
+    }
+    if ($OS.type -ceq 'Client' -and $OS.build -ge 22000) { return 'windows-11-client' }
+    if ($Architecture -eq 'x64' -and $OS.type -ceq 'Server' -and $OS.build -eq 26100) {
+        return 'windows-server-2025-gui-diagnostic'
+    }
+    throw 'A edição do Windows não é suportada para esta prova.'
+}
+
 try {
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
         throw 'A prova corre apenas no runner hospedado.'
@@ -337,10 +386,7 @@ try {
         architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
         process_architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
     }
-    if ($diagnostic.checks.os.build -lt 22000 -or $os.InstallationType -ne 'Client') { throw 'A imagem não é Windows 11 cliente.' }
-    if ($diagnostic.checks.os.architecture -ne 'Arm64' -or $diagnostic.checks.os.process_architecture -ne 'Arm64') {
-        throw 'A prova exige Windows e PowerShell ARM64 nativos.'
-    }
+    $diagnostic.checks.windows_scope = Get-ProbeWindowsScope $diagnostic.checks.os $Architecture $Stage
     if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
         throw 'O runner não tem sessão de utilizador interativa.'
     }
@@ -352,29 +398,46 @@ try {
         throw 'A prova exige um ecrã acessível num ambiente de trabalho interativo Default.'
     }
 
-    $url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-winarm64-gpl-8.1.zip'
-    $expected = '2c33782b84f6f6693a6a850a0905cfe570cc49016514c72c4c20b71ae52bfdd8'
-    $archive = Join-Path $env:RUNNER_TEMP 'capture-probe-ffmpeg-arm64.zip'
+    $release = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45'
+    if ($Architecture -eq 'x64') {
+        $url = "$release/ffmpeg-n8.1.3-1018-g945159fc5b-win64-gpl-shared-8.1.zip"
+        $expected = 'c857d67074b27ebbe31f22aaffea840dbf471d199c141b7fa89f1f18c28c4022'
+    } else {
+        $url = "$release/ffmpeg-n8.1.3-1018-g945159fc5b-winarm64-gpl-8.1.zip"
+        $expected = '2c33782b84f6f6693a6a850a0905cfe570cc49016514c72c4c20b71ae52bfdd8'
+    }
+    $archive = Join-Path $env:RUNNER_TEMP "capture-probe-ffmpeg-$Architecture.zip"
     $tools = Join-Path $env:RUNNER_TEMP 'capture-probe-ffmpeg'
     Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 75
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'O hash de FFmpeg ARM64 diverge.' }
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'O hash de FFmpeg diverge.' }
     Expand-Archive -LiteralPath $archive -DestinationPath $tools
     $ffmpeg = (Get-ChildItem -LiteralPath $tools -Filter ffmpeg.exe -Recurse | Select-Object -First 1).FullName
     $ffprobe = Join-Path (Split-Path $ffmpeg) 'ffprobe.exe'
     $devices = & $ffmpeg -hide_banner -devices
     if ($LASTEXITCODE -ne 0 -or ($devices -join [Environment]::NewLine) -notmatch '\bgdigrab\b') {
-        throw 'FFmpeg ARM64 não conseguiu listar o dispositivo gdigrab.'
+        throw 'FFmpeg não conseguiu listar o dispositivo gdigrab.'
     }
-    $diagnostic.checks.ffmpeg_arm64_sha256 = $expected
+    $encoders = & $ffmpeg -hide_banner -encoders
+    if ($LASTEXITCODE -ne 0 -or ($encoders -join [Environment]::NewLine) -notmatch '\blibx264\b') {
+        throw 'FFmpeg não conseguiu listar o codificador libx264.'
+    }
+    $diagnostic.checks["ffmpeg_${Architecture}_sha256"] = $expected
 
     switch ($Stage) {
         'gui' {
             try {
-                Initialize-GuiDesktop
-                $fixture = Open-Fixture 'Windows capture probe - janela de teste' -Interactive
+                $name = 'gui'
+                $title = 'Windows capture probe - janela de teste'
+                if ($diagnostic.checks.windows_scope -eq 'windows-11-client') {
+                    Initialize-GuiDesktop
+                } else {
+                    $name = 'gui-server-diagnostic'
+                    $title = 'Windows Server 2025 - diagnostico grafico'
+                }
+                $fixture = Open-Fixture $title -Interactive
                 Confirm-GuiInteraction $fixture 1
                 $diagnostic.checks.gui_preflight_click = $true
-                $diagnostic.checks.gui_duration = Record 'gui' {
+                $diagnostic.checks.gui_duration = Record $name {
                     Confirm-GuiInteraction $fixture 2
                     $diagnostic.checks.gui_recorded_click = $true
                 }
