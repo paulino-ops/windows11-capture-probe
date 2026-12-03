@@ -163,9 +163,19 @@ try {
     switch ($Stage) {
         'gui' {
             $diagnostic.checks.gui_duration = Record 'gui' {
-                $fixture = Open-Fixture 'Windows capture probe - janela de teste'
-                Focus-Fixture $fixture
-                [void](Wait-Until { [CaptureProbe]::IsWindowVisible($fixture.Handle) } 'A janela gráfica não ficou visível.')
+                $diagnostic.checks.gui_shell_ready = $false
+                try {
+                    [void](Wait-Until {
+                        [CaptureProbe]::GetShellWindow() -ne [IntPtr]::Zero
+                    } 'A shell do Windows não ficou disponível. Consulte a gravação para identificar o ecrã que bloqueou o arranque.')
+                    $diagnostic.checks.gui_shell_ready = $true
+                    $fixture = Open-Fixture 'Windows capture probe - janela de teste'
+                    [void](Wait-Until { [CaptureProbe]::IsWindowVisible($fixture.Handle) } 'A janela gráfica não ficou visível.')
+                    Focus-Fixture $fixture
+                } catch {
+                    $diagnostic.checks.gui_foreground_class = [CaptureProbe]::ForegroundClass()
+                    throw
+                }
             }
         }
         { $_ -in @('win-e','win-v','win-d') } {
